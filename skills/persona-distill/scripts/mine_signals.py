@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Read-only signal miner for Antigravity transcripts, Codex threads, and Markdown notes.
+"""Read-only signal miner for Antigravity transcripts, Codex threads, global rules, and text/Markdown notes.
 
 Extracts user corrections, explicit rules, delegation boundaries, and rejections
 from the last N days while redacting IP addresses, tokens, phone numbers, and emails.
@@ -12,8 +12,10 @@ import argparse
 import datetime
 import json
 import pathlib
+import platform
 import re
 import shlex
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -34,6 +36,18 @@ SKIP_FILENAME_KEYWORDS = (
     "密码",
 )
 
+GLOBAL_RULE_RELATIVE_PATHS = (
+    ".gemini/GEMINI.md",
+    ".codex/AGENTS.md",
+    ".claude/CLAUDE.md",
+    ".qoder/AGENTS.md",
+    ".qoderwork/AGENTS.md",
+    ".workbuddy/AGENTS.md",
+    ".codebuddy/AGENTS.md",
+    ".qwen/AGENTS.md",
+    ".dsh/AGENTS.md",
+)
+
 BUCKETS = {
     "principles_and_rules": [
         "原则", "策略", "规则", "以后", "默认", "记住", "习惯", "红线", "底线",
@@ -45,7 +59,7 @@ BUCKETS = {
     ],
     "delegation_and_boundaries": [
         "拍板", "自主", "请示", "汇报", "派发", "验收", "走查", "截图",
-        "群里", "艾特", "@", "权限", "合并", "部署", "delegate", "approve",
+        "群里", "艾特", "@", "权限", "合并", "部署", "配额", "delegate", "approve",
     ],
     "rejections_and_antipatterns": [
         "不要", "严禁", "禁止", "别用", "不行", "打回", "重做", "删掉",
@@ -146,6 +160,25 @@ def mine_codex(cutoff_ts: float, home: pathlib.Path) -> Iterable[tuple[str, str,
                 yield ((dt or "")[:10], f"codex:{repo}", cleaned)
 
 
+def mine_rules(home: pathlib.Path) -> Iterable[tuple[str, str, str]]:
+    for rel in GLOBAL_RULE_RELATIVE_PATHS:
+        p = home / rel
+        if not p.exists() or not p.is_file() or should_skip_path(p):
+            continue
+        try:
+            st = p.stat()
+            if st.st_size > 200_000:
+                continue
+            dt = datetime.datetime.fromtimestamp(st.st_mtime).strftime("%Y-%m-%d")
+            tag = f"rule:{p.parent.name}/{p.name}"
+            for line in p.read_text(encoding="utf-8", errors="ignore").splitlines():
+                s = re.sub(r"\s+", " ", line).strip()
+                if len(s) >= 12 and not s.startswith("#") and not s.startswith("<!--"):
+                    yield (dt, tag, s)
+        except OSError:
+            continue
+
+
 def mine_markdown(cutoff_ts: float, dirs: list[pathlib.Path]) -> Iterable[tuple[str, str, str]]:
     for root in dirs:
         if not root.exists():
@@ -166,19 +199,46 @@ def mine_markdown(cutoff_ts: float, dirs: list[pathlib.Path]) -> Iterable[tuple[
                 continue
 
 
-def collect_local(days: int, sources: set[str], md_dirs: list[pathlib.Path], max_per_bucket: int) -> dict:
+def mine_text_files(files: list[pathlib.Path]) -> Iterable[tuple[str, str, str]]:
+    for p in files:
+        if not p.exists() or not p.is_file() or should_skip_path(p):
+            continue
+        try:
+            st = p.stat()
+            if st.st_size > 2_000_000:
+                continue
+            dt = datetime.datetime.fromtimestamp(st.st_mtime).strftime("%Y-%m-%d")
+            for line in p.read_text(encoding="utf-8", errors="ignore").splitlines():
+                s = re.sub(r"\s+", " ", line).strip()
+                if len(s) >= 12 and not s.startswith("<!--"):
+                    yield (dt, f"file:{p.name}", s)
+        except OSError:
+            continue
+
+
+def collect_local(
+    days: int,
+    sources: set[str],
+    md_dirs: list[pathlib.Path],
+    text_files: list[pathlib.Path],
+    max_per_bucket: int,
+) -> dict:
     cutoff_ts = (datetime.datetime.now() - datetime.timedelta(days=days)).timestamp()
     buckets: dict[str, list[dict]] = {k: [] for k in BUCKETS}
     seen: set[str] = set()
     home = pathlib.Path.home()
 
     stream: list[tuple[str, str, str]] = []
+    if "rules" in sources:
+        stream.extend(mine_rules(home))
     if "agy" in sources:
         stream.extend(mine_agy(cutoff_ts, home))
     if "codex" in sources:
         stream.extend(mine_codex(cutoff_ts, home))
     if "md" in sources and md_dirs:
         stream.extend(mine_markdown(cutoff_ts, md_dirs))
+    if text_files:
+        stream.extend(mine_text_files(text_files))
 
     for dt, src, raw_msg in stream:
         cleaned = redact(raw_msg)
@@ -204,7 +264,7 @@ def collect_local(days: int, sources: set[str], md_dirs: list[pathlib.Path], max
 
 def collect_remote(remote_host: str, days: int, sources: set[str], max_per_bucket: int) -> dict:
     script_src = pathlib.Path(__file__).read_text(encoding="utf-8")
-    remote_sources = ",".join(s for s in sorted(sources) if s in ("agy", "codex"))
+    remote_sources = ",".join(s for s in sorted(sources) if s in ("agy", "codex", "rules"))
     if not remote_sources:
         return {"buckets": {k: [] for k in BUCKETS}}
     cmd = f"python3 - --days {int(days)} --sources {shlex.quote(remote_sources)} --max-per-bucket {int(max_per_bucket)} --format json"
@@ -260,25 +320,79 @@ def format_markdown(data: dict) -> str:
     return "\n".join(lines)
 
 
+def preflight_check() -> dict:
+    home = pathlib.Path.home()
+    agy_brain = home / ".gemini" / "antigravity" / "brain"
+    agy_ok = agy_brain.exists() and any(
+        d.is_dir() and d.name != "tempmediaStorage" and (d / ".system_generated" / "logs" / "transcript.jsonl").exists()
+        for d in agy_brain.iterdir()
+    )
+    codex_ok = (home / ".codex" / "state_5.sqlite").exists()
+    rules_found = [
+        rel
+        for rel in GLOBAL_RULE_RELATIVE_PATHS
+        if (home / rel).exists() and (home / rel).is_file() and not should_skip_path(home / rel)
+    ]
+
+    clis = {name: bool(shutil.which(name)) for name in ("dws", "gh", "npx", "dsh", "qoder", "codebuddy")}
+    has_rich_local = agy_ok or codex_ok or bool(rules_found)
+    mode = "full-local" if has_rich_local else "docs-or-interview"
+
+    reminders: list[str] = []
+    if has_rich_local:
+        reminders.append("已检测到本地历史对话或全局规则，可在用户授权后直接跑 --sources agy,codex,rules 挖掘。")
+    else:
+        reminders.append("未检测到本地 Antigravity/Codex 对话历史：请直接让用户丢 2–3 份代表作，或用 interview-bank.md 访谈 6–8 题零资料冷启动。")
+    if clis["dws"]:
+        reminders.append("检测到 dws CLI：仅当用户明确要求采集钉钉群/文档时，先运行 env -u http_proxy -u https_proxy -u all_proxy dws contact +me 检查登录态，未登录则停下提醒。")
+    else:
+        reminders.append("未检测到 dws CLI：若用户想参考钉钉沟通记录，可引导其直接复制 2–3 段群消息或导出文档粘贴。")
+
+    return {
+        "python_version": platform.python_version(),
+        "platform": platform.system(),
+        "recommended_mode": mode,
+        "detected_local_sources": {
+            "agy_available": agy_ok,
+            "codex_available": codex_ok,
+            "global_rules_found": rules_found,
+        },
+        "detected_external_clis": clis,
+        "user_reminders": reminders,
+    }
+
+
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Read-only persona signal miner (AGY / Codex / Markdown).")
+    parser = argparse.ArgumentParser(description="Read-only persona signal miner (AGY / Codex / Rules / Markdown).")
+    parser.add_argument("--preflight", action="store_true", help="Inspect available local sources/CLIs without reading content and emit reminders")
     parser.add_argument("--days", type=int, default=30, help="Lookback window in days (default: 30)")
-    parser.add_argument("--sources", default="agy,codex", help="Comma-separated sources: agy,codex,md")
+    parser.add_argument("--sources", default="agy,codex,rules", help="Comma-separated sources: agy,codex,rules,md")
     parser.add_argument("--md-dir", action="append", default=[], type=pathlib.Path, help="Local Markdown directory to scan (repeatable)")
-    parser.add_argument("--remote", help="Optional SSH user@host to also mine AGY/Codex read-only")
+    parser.add_argument("--text-file", action="append", default=[], type=pathlib.Path, help="Local .txt/.md export file to scan (repeatable)")
+    parser.add_argument("--remote", help="Optional SSH user@host to also mine AGY/Codex/Rules read-only")
     parser.add_argument("--max-per-bucket", type=int, default=40, help="Max items per bucket (default: 40)")
     parser.add_argument("--format", choices=["md", "json"], default="md", help="Output format (default: md)")
     parser.add_argument("--out", type=pathlib.Path, help="Output file path (prints to stdout if omitted)")
     args = parser.parse_args()
 
+    if args.preflight:
+        print(json.dumps(preflight_check(), ensure_ascii=False, indent=2))
+        return 0
+
     sources = {s.strip().lower() for s in args.sources.split(",") if s.strip()}
-    valid = {"agy", "codex", "md"}
+    valid = {"agy", "codex", "rules", "md"}
     unknown = sources - valid
     if unknown:
         print(f"Unsupported sources: {sorted(unknown)}", file=sys.stderr)
         return 2
 
-    res = collect_local(args.days, sources, [p.expanduser() for p in args.md_dir], args.max_per_bucket)
+    res = collect_local(
+        args.days,
+        sources,
+        [p.expanduser() for p in args.md_dir],
+        [p.expanduser() for p in args.text_file],
+        args.max_per_bucket,
+    )
     if args.remote:
         remote_res = collect_remote(args.remote, args.days, sources, args.max_per_bucket)
         res = merge_results(res, remote_res, args.max_per_bucket)

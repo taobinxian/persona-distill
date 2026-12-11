@@ -35,7 +35,7 @@
 | 客户端 / 平台 | 安装方式 | 运行模式 | 备注 |
 | :--- | :--- | :--- | :--- |
 | **Antigravity / Claude Code / Codex / Cursor** | `./install.sh` 或 `npx skills add taobinxian/persona-distill` | 完整本地模式 | 自动识别 `~/.agents`、`~/.claude`、`~/.codex`、`~/.cursor`、`~/.gemini/*` |
-| **WorkBuddy / CodeBuddy** | `./install.sh` 或客户端导入 ZIP | 完整本地模式 | 自动识别 `~/.workbuddy`、`~/.codebuddy` |
+| **WorkBuddy / CodeBuddy** | `./install.sh` 或客户端导入 ZIP | 完整本地模式 | 自动识别 `~/.workbuddy`、`~/.workbuddy-ai`、`~/.codebuddy` |
 | **Qoder / QoderWork** | `./install.sh` 或客户端导入 | 完整本地模式 | 自动识别 `~/.qoder`、`~/.qoder-cn`、`~/.qoderwork` |
 | **千问办公 / Qwen Code** | `npx skills add taobinxian/persona-distill --agent qianwen` 或 `./install.sh` | 本地 / 轻量混合 | 自动识别 `~/.qwen`；无 Shell 时自动切单文件指令卡 |
 | **DSH（DeepSeek Harness）** | `./install.sh` | 完整本地模式 | 自动识别 `~/.dsh`；无头模式注意事项见下文 |

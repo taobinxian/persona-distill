@@ -44,6 +44,7 @@ roots = [
     # Domestic AI agents & desktop workbenches
     home / '.dsh',
     home / '.workbuddy',
+    home / '.workbuddy-ai',
     home / '.codebuddy',
     home / '.qoder',
     home / '.qoder-cn',

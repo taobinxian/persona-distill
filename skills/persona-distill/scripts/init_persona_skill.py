@@ -17,10 +17,12 @@ AUDIT_SCRIPT_TEMPLATE = r'''#!/usr/bin/env python3
 from __future__ import annotations
 
 import argparse
+import io
 import json
 import pathlib
 import re
 import sys
+import tokenize
 
 SKILL_ROOT = pathlib.Path(__file__).resolve().parent.parent
 
@@ -52,19 +54,111 @@ SECRET_PATTERNS = [
 ]
 
 
-def audit_text(text: str, mode: str, check_buzzwords: bool = True) -> dict:
+LINE_BUDGET = {
+    "SKILL.md": 220,
+    "references/01-main-job-playbook.md": 160,
+    "references/02-thinking-and-decisions.md": 120,
+    "references/03-voice-and-writing.md": 120,
+    "references/04-side-projects-and-life.md": 120,
+    "references/05-evolution-protocol.md": 120,
+}
+
+HTML_IGNORE = re.compile(r"<!--[ \t]*audit:ignore-(line|start|end)[ \t]*-->")
+PYTHON_IGNORE = re.compile(r"#[ \t]*audit:ignore-(line|start|end)[ \t]*")
+LINE_END = re.compile(r"[ \t]*(?:\n|\Z)")
+# Consume Markdown examples and HTML syntax before looking for a directive.
+QUOTE_PREFIX = r"(?:[ ]{0,3}>[ \t]?)*"
+MARKDOWN_TOKENS = re.compile(
+    rf"^{QUOTE_PREFIX}[ ]{{0,3}}(?:(?:[-+*]|\d+[.)])[ \t]+)?"
+    r"(?P<fence>(?P<fence_char>`|~)(?P=fence_char){2,})[^\n]*(?:\n|\Z)"
+    rf".*?(?:^{QUOTE_PREFIX}[ ]{{0,3}}(?P=fence)(?P=fence_char)*[ \t]*$|\Z)"
+    r"|(?P<indented>^(?: {4}|\t)[^\n]*)"
+    r"|\\[^\w\s]"
+    r"|(?<!`)(?P<ticks>`+)(?!`)(?:(?!\n[ \t]*\n).)*?(?<!`)(?P=ticks)(?!`)"
+    r"|(?i:<(?P<raw_tag>script|style|pre|textarea)(?=[\s>]).*?(?:</(?P=raw_tag)[ \t]*>|\Z))"
+    r"""|<[A-Za-z][\w:-]*(?:[^<>"']|"[^"]*"|'[^']*')*>"""
+    r"|(?P<comment><!--.*?(?:-->|\Z))",
+    re.MULTILINE | re.DOTALL,
+)
+
+
+def ignore_markers(text: str, suffix: str) -> dict[int, str]:
+    markers: dict[int, str] = {}
+    markdown = suffix in (".md", ".markdown")
+    plain_text = not markdown and suffix != ".py"
+    if markdown or plain_text:
+        lineno = 1
+        offset = 0
+
+        def inspect_markdown_token(token: re.Match) -> str:
+            nonlocal lineno, offset
+            lineno += text.count("\n", offset, token.start())
+            offset = token.start()
+            if token.group("comment") is not None:
+                marker = HTML_IGNORE.fullmatch(token.group())
+                if marker and LINE_END.match(text, token.end()):
+                    markers[lineno] = marker.group(1)
+            if token.group("indented") is not None:
+                return token.group()
+            return re.sub(r"[^\n]", " ", token.group())
+
+        python_text = MARKDOWN_TOKENS.sub(inspect_markdown_token, text)
+    else:
+        python_text = text
+
+    if not markdown:
+        try:
+            for token in tokenize.generate_tokens(io.StringIO(python_text).readline):
+                if token.type == tokenize.COMMENT:
+                    marker = PYTHON_IGNORE.fullmatch(token.string)
+                    if marker:
+                        markers[token.start[0]] = marker.group(1)
+                elif plain_text and token.type == tokenize.STRING:
+                    # A directive inside a Python multiline string is an example.
+                    for line in range(token.start[0], token.end[0]):
+                        markers.pop(line, None)
+        except (tokenize.TokenError, SyntaxError):
+            # Snippets can be incomplete. Literal checks still scan the entire input.
+            pass
+
+    return markers
+
+
+def style_exempt_lines(markers: dict[int, str], errors: list[dict]) -> set[int]:
+    exempt: set[int] = set()
+    starts: list[int] = []
+    for lineno, marker in sorted(markers.items()):
+        if marker == "line":
+            exempt.add(lineno)
+        elif marker == "start":
+            starts.append(lineno)
+        elif not starts:
+            errors.append({"line": lineno, "rule": "orphan-ignore-end", "detail": "Ignore end has no matching start"})
+        else:
+            start = starts.pop()
+            if not starts:
+                exempt.update(range(start, lineno + 1))
+
+    for start in starts:
+        errors.append({"line": start, "rule": "unclosed-ignore-block", "detail": "Ignore start has no matching end"})
+    return exempt
+
+
+def audit_text(text: str, mode: str, check_buzzwords: bool = True, suffix: str = "") -> dict:
     errors: list[dict] = []
     warnings: list[dict] = []
+    exempt = style_exempt_lines(ignore_markers(text, suffix), errors)
 
-    for lineno, line in enumerate(text.splitlines(), 1):
-        for ch in BANNED_CHARS:
-            if ch in line:
-                errors.append({"line": lineno, "rule": "banned-char", "detail": f"Found banned character: U+{ord(ch):04X}"})
+    for lineno, line in enumerate(text.split("\n"), 1):
+        if lineno not in exempt:
+            for ch in BANNED_CHARS:
+                if ch in line:
+                    errors.append({"line": lineno, "rule": "banned-char", "detail": f"Found banned character: U+{ord(ch):04X}"})
 
-        if check_buzzwords:
-            for bw in BUZZWORDS:
-                if bw in line:
-                    errors.append({"line": lineno, "rule": "ai-buzzword", "detail": f"Found banned buzzword: {bw}"})
+            if check_buzzwords:
+                for bw in BUZZWORDS:
+                    if bw in line:
+                        errors.append({"line": lineno, "rule": "ai-buzzword", "detail": f"Found banned buzzword: {bw}"})
 
         for pat, desc in SECRET_PATTERNS:
             if re.search(pat, line):
@@ -92,34 +186,39 @@ def self_check() -> dict:
     errors: list[dict] = []
     warnings: list[dict] = []
 
-    skill_md = SKILL_ROOT / "SKILL.md"
-    if not skill_md.exists():
-        return {"passed": False, "errors": [{"file": "SKILL.md", "detail": "Missing SKILL.md"}], "warnings": []}
-
-    skill_lines = skill_md.read_text(encoding="utf-8").splitlines()
-    if len(skill_lines) > 220:
-        errors.append({"file": "SKILL.md", "detail": f"Line count {len(skill_lines)} exceeds 220-line budget"})
-
-    skill_txt = "\n".join(skill_lines)
-    for m in re.finditer(r"\[[^\]]+\]\((references/[^)]+)\)", skill_txt):
-        target = SKILL_ROOT / m.group(1)
-        if not target.exists():
-            errors.append({"file": "SKILL.md", "detail": f"Broken reference link: {m.group(1)}"})
-
+    line_counts: dict[str, int] = {}
     for path in sorted(SKILL_ROOT.rglob("*")):
-        if not path.is_file() or "__pycache__" in str(path):
+        if not path.is_file() or "__pycache__" in path.relative_to(SKILL_ROOT).parts:
             continue
-        rel = str(path.relative_to(SKILL_ROOT))
+        rel = path.relative_to(SKILL_ROOT).as_posix()
         txt = path.read_text(encoding="utf-8", errors="ignore")
-        res = audit_text(txt, mode="internal", check_buzzwords=(path.suffix == ".md"))
+        if rel in LINE_BUDGET:
+            line_counts[rel] = len(txt.splitlines())
+            if line_counts[rel] > LINE_BUDGET[rel]:
+                errors.append({
+                    "file": rel,
+                    "detail": f"Line count {line_counts[rel]} exceeds {LINE_BUDGET[rel]}-line budget",
+                })
+
+        if rel == "SKILL.md":
+            for m in re.finditer(r"\[[^\]]+\]\((references/[^)]+)\)", txt):
+                if not (SKILL_ROOT / m.group(1)).exists():
+                    errors.append({"file": rel, "detail": f"Broken reference link: {m.group(1)}"})
+
+        res = audit_text(txt, mode="internal", check_buzzwords=(path.suffix == ".md"), suffix=path.suffix)
         for err in res["errors"]:
             errors.append({"file": rel, **err})
         for warn in res["warnings"]:
             warnings.append({"file": rel, **warn})
 
+    for rel in LINE_BUDGET:
+        if rel not in line_counts:
+            errors.append({"file": rel, "detail": f"Missing {rel}"})
+
     return {
         "skill_root": str(SKILL_ROOT),
-        "skill_md_lines": len(skill_lines),
+        "skill_md_lines": line_counts.get("SKILL.md", 0),
+        "line_budgets": LINE_BUDGET,
         "passed": len(errors) == 0,
         "error_count": len(errors),
         "warning_count": len(warnings),
@@ -139,7 +238,7 @@ def main() -> int:
         report = self_check()
     else:
         text = args.file.read_text(encoding="utf-8") if args.file else sys.stdin.read()
-        report = audit_text(text, mode=args.mode)
+        report = audit_text(text, mode=args.mode, suffix=args.file.suffix if args.file else "")
 
     print(json.dumps(report, ensure_ascii=False, indent=2))
     return 0 if report["passed"] else 1
@@ -246,6 +345,12 @@ python3 scripts/audit_output.py --mode public --file <path>
 ## 一、绝对禁止项
 1. **禁用字符 / 禁用词**：`[TODO: 列出具体禁字与黑话清单，并同步至 scripts/audit_output.py]`
 2. **禁止句式**：`[TODO: 例如：生硬四字格、空洞口号、无依据极限词]`
+
+逐字列出禁用词时，用 `<!-- audit:ignore-start -->` 与 `<!-- audit:ignore-end -->` 包裹清单，或在单条示例的行尾加 `<!-- audit:ignore-line -->`。
+
+<!-- audit:ignore-start -->
+- 禁用词示例：\u8d4b\u80fd
+<!-- audit:ignore-end -->
 
 ## 二、场合语气梯度
 | 场合 | 语气要求 | 修饰容忍度 |

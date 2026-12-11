@@ -43,6 +43,8 @@ GLOBAL_RULE_RELATIVE_PATHS = (
     ".qoder/AGENTS.md",
     ".qoderwork/AGENTS.md",
     ".workbuddy/AGENTS.md",
+    ".workbuddy-ai/AGENTS.md",
+    ".workbuddy-ai/CLAUDE.md",
     ".codebuddy/AGENTS.md",
     ".qwen/AGENTS.md",
     ".dsh/AGENTS.md",
@@ -96,6 +98,26 @@ def classify_message(msg: str) -> list[str]:
         if any(k.lower() in low for k in kws):
             matched.append(bucket)
     return matched
+
+
+def is_automated_prompt(msg: str) -> bool:
+    # Corrections can quote the same flags and scripts that scheduled prompts use.
+    if re.match(r"\s*(?:以后\s*)?(?:不要|别用|别再|请勿|严禁|禁止)", msg):
+        return False
+    if "--fetch-only" in msg:
+        return True
+    if re.match(
+        r"\s*(?:执行每日|[（(]\s*参考[^）)\n]*[）)]\s*执行每日"
+        r"|每日\s*\d{1,2}:\d{2}(?!\d|\s*的)|按\s*(?:<[^>\n]+>|\S+)\s*技能\s*执行每日"
+        r"|Scheduled task:|Cron job:)",
+        msg,
+        re.IGNORECASE,
+    ):
+        return True
+    return len(msg) > 120 and bool(re.search(
+        r"(?<![\w./-])/?(?:[\w.-]+/)*[\w.-]+\.sh(?![\w./-])|\bdate\s+['\"]\+%Y-%m-%d['\"]",
+        msg,
+    ))
 
 
 def extract_user_request(raw: str) -> str:
@@ -240,7 +262,11 @@ def collect_local(
     if text_files:
         stream.extend(mine_text_files(text_files))
 
+    skipped_automated_prompts = 0
     for dt, src, raw_msg in stream:
+        if is_automated_prompt(raw_msg):
+            skipped_automated_prompts += 1
+            continue
         cleaned = redact(raw_msg)
         matched_buckets = classify_message(cleaned)
         if not matched_buckets:
@@ -258,6 +284,7 @@ def collect_local(
         "generated_at": datetime.datetime.now().isoformat(timespec="seconds"),
         "days": days,
         "sources": sorted(sources),
+        "skipped_automated_prompts": skipped_automated_prompts,
         "buckets": buckets,
     }
 
@@ -282,6 +309,9 @@ def collect_remote(remote_host: str, days: int, sources: set[str], max_per_bucke
 def merge_results(local_res: dict, remote_res: dict | None, max_per_bucket: int) -> dict:
     if not remote_res:
         return local_res
+    local_res["skipped_automated_prompts"] = (
+        local_res.get("skipped_automated_prompts", 0) + remote_res.get("skipped_automated_prompts", 0)
+    )
     for b, items in remote_res.get("buckets", {}).items():
         existing = {re.sub(r"\W+", "", x["text"].lower())[:80] for x in local_res["buckets"].get(b, [])}
         for item in items:
@@ -305,8 +335,11 @@ def format_markdown(data: dict) -> str:
         "",
         f"- 生成时间：`{data['generated_at']}`",
         f"- 扫描窗口：近 `{data['days']}` 天 ｜ 来源：`{', '.join(data['sources'])}`",
-        "",
     ]
+    skipped = data.get("skipped_automated_prompts", 0)
+    if skipped > 0:
+        lines.append(f"- 已过滤 {skipped} 条定时或自动化提示词")
+    lines.append("")
     for b in BUCKETS:
         items = data["buckets"].get(b, [])
         lines.append(f"## {titles[b]}（{len(items)} 条）")

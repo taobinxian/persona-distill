@@ -23,7 +23,7 @@ description: >-
 | **Stage 1** | 五路证据采集 | `scripts/mine_signals.py` + `references/interview-bank.md` | 静态档案、全局规则、近 30 天纠偏信号、正反语料、补盲访谈答案 |
 | **Stage 2** | 三层拆解与建骨架 | `scripts/init_persona_skill.py` + `references/architecture-blueprint.md` | 划清全局规则 / 知识库指针 / Skill 边界，生成目录或单文件卡 |
 | **Stage 3** | 填充高密度内容 | `references/architecture-blueprint.md` | 写完 5 份 `references/*.md` 与定制版 `audit_output.py`（或单文件指令卡） |
-| **Stage 4** | 自检与 A/B 盲测 | `audit_output.py --self-check` + `references/blind-test-rubric.md` | 脚本 0 报错；3–4 道真题盲测均达 ≥ 4/5「像本人」 |
+| **Stage 4** | 自检与 A/B 盲测 | `audit_output.py --self-check` + `references/blind-test-rubric.md` | 脚本 0 报错；向用户呈上 3 道真题及 A/B 回答，5 个维度均获至少 4 分（用户明确跳过时除外） |
 | **Stage 5** | 挂载与用起来指引 | `references/onboarding-and-preflight.md` | 接入目标端或导入桌面端，并就位 `05-evolution-protocol.md` |
 
 ---
@@ -82,10 +82,12 @@ python3 <skill_dir>/scripts/init_persona_skill.py \
 
 随后按 `references/architecture-blueprint.md` 填充 `SKILL.md`（≤ 220 行）和 5 份 `references/*.md`，并将目标人物的禁用字、行业黑话、敏感词写入 `scripts/audit_output.py`。
 
+规则文档必须逐字列出禁用词时，在对应行尾加内置注释 `<!-- audit:ignore-line -->`，或用成对的 `<!-- audit:ignore-start -->` 与 `<!-- audit:ignore-end -->` 包裹清单。保留原有门禁，自检仍扫描敏感信息并对未闭合或孤立的标记报错。
+
 ---
 
 ## Stage 4 & 5：门禁自检、A/B 盲测与收口交付
 
 1. **确定性门禁**：运行目标 Skill 自带的 `scripts/audit_output.py --self-check` 并测正反样例，确保 0 报错、0 敏感字面量泄露。
-2. **真题 A/B 盲测**：按 [references/blind-test-rubric.md](references/blind-test-rubric.md) 挑 3–4 道高频考题，对比「不挂 Skill」与「挂载 Skill」的输出，由本人按 5 维 Rubric 打分；任一维度 < 4/5 先修参考文档与正反样本再复测。
+2. **真题 A/B 盲测**。用户明确要求跳过整项盲测时，记录为「已跳过」。其余情况，自检通过后 Agent 必须按 [references/blind-test-rubric.md](references/blind-test-rubric.md) 从采集证据中选出 3 道真题，生成未加载和已加载 Skill 的两份回答，逐题直接呈给用户按 5 个维度盲评。仅运行 `--self-check` 或提示用户自行打分均未完成 Stage 4。任一维度低于 4/5 时，先修参考文档与正反样本再复测。
 3. **收口交付与“用起来”指引**：按 `references/onboarding-and-preflight.md` 第四节给出对应客户端的操作指引（放到哪个技能目录 / 拖入哪个上传入口 / 复制到哪），并确认 `05-evolution-protocol.md` 已就位，后续纠偏只做增量更新（有增必有减）。
